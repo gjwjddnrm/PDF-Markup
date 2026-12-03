@@ -216,11 +216,10 @@
       pageManagerBtn.disabled = false;
       resetBtn.disabled = false;
       filenameLabel.textContent = displayName;
-      return doc.getPage(1).then(function(page){
-        var vp1 = page.getViewport({scale:1});
-        editScale = computeFitScale(vp1.width, vp1.height);
+      return loadPageSizes().then(function(){
+        editScale = computeFitScale();
         updateZoomLabel();
-        renderPage(1);
+        buildLayout(null);
         updateUndoRedoBtns();
       });
     });
@@ -255,7 +254,7 @@
         numPages = doc.numPages;
         syncPageOrder();
         renderModalGrid();
-        renderPage(currentPage);
+        refreshDocLayout(currentAnchor());
         modalStatus.textContent = '페이지가 추가되었습니다 (총 ' + numPages + '페이지)';
       }).catch(function(err){
         console.error(err);
@@ -291,9 +290,8 @@
     pageRotations = {};
     pageOrder = [];
 
-    if(pageWrap && pageWrap.parentNode){ pageWrap.parentNode.removeChild(pageWrap); }
-    pageWrap = null; pdfCanvas = null; overlayCanvas = null; textLayerDiv = null;
-    pdfCtx = null; overlayCtx = null;
+    clearLayout();
+    pageSizes = {};
 
     fileInput.value = '';
     filenameLabel.textContent = '';
@@ -346,24 +344,231 @@
     handleIncomingFiles(e.dataTransfer.files);
   });
 
+  // ===== 연속 보기: 모든 페이지를 위아래로 쌓고, 화면 근처의 페이지만 그림 (대용량 도면도 메모리 절약) =====
+  var pagesContainer = null;   // 페이지들을 담는 세로 목록
+  var pageViews = {};          // 페이지 번호 → { wrap, pdfCanvas, overlay, textLayer, cssW, cssH, rendered, task }
+  var pageSizes = {};          // 페이지 번호 → 100% 크기 {w, h}
+  var pageObserver = null;
+  var layoutGen = 0;
+  var visiblePage = 1;         // 지금 화면에 보이는 페이지 (위쪽 표시용)
+
+  function loadPageSizes(){
+    var jobs = [];
+    pageSizes = {};
+    for(var n=1; n<=numPages; n++){
+      (function(pn){
+        jobs.push(pdfDoc.getPage(pn).then(function(page){
+          var vp = page.getViewport({scale:1});
+          pageSizes[pn] = { w: vp.width, h: vp.height };
+        }));
+      })(n);
+    }
+    return Promise.all(jobs);
+  }
+
+  function releaseView(v){
+    if(v.task){ try { v.task.cancel(); } catch(err){} v.task = null; }
+    v.pdfCanvas.width = 0; v.pdfCanvas.height = 0;
+    v.overlay.width = 0; v.overlay.height = 0;
+    v.textLayer.innerHTML = '';
+    v.rendered = false; v.rendering = false;
+  }
+
+  function renderView(pn){
+    var v = pageViews[pn];
+    if(!v || v.rendered || v.rendering) return;
+    v.rendering = true;
+    var gen = layoutGen;
+    pdfDoc.getPage(pn).then(function(page){
+      if(gen!==layoutGen || !v.rendering) return;
+      var viewport = page.getViewport({scale: editScale});
+      v.pdfCanvas.width = Math.floor(viewport.width*OUTPUT_SCALE); v.pdfCanvas.height = Math.floor(viewport.height*OUTPUT_SCALE);
+      v.overlay.width = Math.floor(viewport.width*OUTPUT_SCALE); v.overlay.height = Math.floor(viewport.height*OUTPUT_SCALE);
+      v.task = page.render({canvasContext: v.pdfCanvas.getContext('2d'), viewport: viewport, transform: [OUTPUT_SCALE,0,0,OUTPUT_SCALE,0,0]});
+      return v.task.promise.then(function(){
+        v.task = null;
+        if(gen!==layoutGen || !v.rendering) return;
+        v.rendered = true; v.rendering = false;
+        redrawPage(pn);
+        return page.getTextContent().then(function(textContent){
+          if(gen!==layoutGen || !v.rendered) return;
+          buildTextLayer(textContent, v.textLayer, viewport);
+        });
+      });
+    }).catch(function(err){
+      v.rendering = false;
+      if(err && err.name==='RenderingCancelledException') return;
+      console.error(err);
+    });
+  }
+
+  function makePageView(pn){
+    var size = pageSizes[pn] || { w: 600, h: 800 };
+    var cssW = size.w*editScale, cssH = size.h*editScale;
+    var wrap = document.createElement('div');
+    wrap.className = 'pme-page-wrap';
+    wrap.setAttribute('data-page', String(pn));
+    wrap.style.width = cssW + 'px'; wrap.style.height = cssH + 'px';
+    var pc = document.createElement('canvas');
+    pc.style.width = cssW + 'px'; pc.style.height = cssH + 'px';
+    var tl = document.createElement('div');
+    tl.className = 'pme-textlayer';
+    tl.style.width = cssW + 'px'; tl.style.height = cssH + 'px';
+    var ov = document.createElement('canvas');
+    ov.className = 'pme-overlay';
+    ov.style.width = cssW + 'px'; ov.style.height = cssH + 'px';
+    wrap.appendChild(pc); wrap.appendChild(tl); wrap.appendChild(ov);
+    var v = { pn: pn, wrap: wrap, pdfCanvas: pc, overlay: ov, textLayer: tl, cssW: cssW, cssH: cssH,
+              pdfCtx: pc.getContext('2d'), overlayCtx: ov.getContext('2d'), rendered: false, rendering: false, task: null };
+    attachOverlayEvents(ov, pn);
+    return v;
+  }
+
+  // 편집할 페이지를 바꿈 (그 페이지를 누르는 순간 자동으로 호출)
+  function activatePage(pn){
+    var v = pageViews[pn];
+    if(!v) return;
+    if(pn===currentPage && overlayCanvas===v.overlay) return;
+    closeTextEditor(true);
+    var prev = currentPage;
+    polygonDraft = null;
+    selectedId = null; selectedGroupIds = [];
+    currentPage = pn;
+    if(pageViews[prev]) redrawPage(prev);
+    pageWrap = v.wrap; pdfCanvas = v.pdfCanvas; overlayCanvas = v.overlay; textLayerDiv = v.textLayer;
+    pdfCtx = v.pdfCtx; overlayCtx = v.overlayCtx;
+    pageCssWidth = v.cssW; pageCssHeight = v.cssH;
+    updateDeleteBtn();
+  }
+
+  function clearLayout(){
+    layoutGen++;
+    if(pageObserver){ pageObserver.disconnect(); pageObserver = null; }
+    Object.keys(pageViews).forEach(function(k){ releaseView(pageViews[k]); });
+    pageViews = {};
+    if(pagesContainer && pagesContainer.parentNode) pagesContainer.parentNode.removeChild(pagesContainer);
+    pagesContainer = null;
+    pageWrap = null; pdfCanvas = null; overlayCanvas = null; textLayerDiv = null;
+    pdfCtx = null; overlayCtx = null;
+  }
+
+  // 페이지 목록을 (다시) 만듦. anchor = {page, frac}: 그 페이지의 같은 위치가 화면 위에 오도록 스크롤
+  function buildLayout(anchor){
+    closeTextEditor(true);
+    clearLayout();
+    var gen = layoutGen;
+    pagesContainer = document.createElement('div');
+    pagesContainer.className = 'pme-pages';
+    syncPageOrder();
+    pageOrder.forEach(function(pn){
+      var v = makePageView(pn);
+      pageViews[pn] = v;
+      pagesContainer.appendChild(v.wrap);
+    });
+    canvasArea.appendChild(pagesContainer);
+    var first = (anchor && pageViews[anchor.page]) ? anchor.page : pageOrder[0];
+    currentPage = -1;
+    activatePage(first);
+    pageObserver = new IntersectionObserver(function(entries){
+      if(gen!==layoutGen) return;
+      entries.forEach(function(en){
+        var pn = parseInt(en.target.getAttribute('data-page'), 10);
+        var v = pageViews[pn];
+        if(!v) return;
+        if(en.isIntersecting) renderView(pn);
+        else if(!(pn===currentPage && (isDrawing || dragMode || activeTextEditor))) releaseView(v);
+      });
+    }, { root: canvasArea, rootMargin: '150% 0px 150% 0px' });
+    pageOrder.forEach(function(pn){ pageObserver.observe(pageViews[pn].wrap); });
+    if(anchor && pageViews[anchor.page]){
+      var w = pageViews[anchor.page].wrap;
+      canvasArea.scrollTop += (w.getBoundingClientRect().top - canvasArea.getBoundingClientRect().top) + (anchor.frac||0)*w.offsetHeight - (anchor.frac ? 0 : 12);
+    } else {
+      canvasArea.scrollTop = 0;
+    }
+    visiblePage = first;
+    updateVisiblePage();
+    statusEl.textContent = fileNameBase + '.pdf' + '\n' + numPages + '페이지';
+  }
+
+  // 지금 화면 위쪽에 보이는 페이지와 그 안의 위치(0~1)
+  function currentAnchor(){
+    if(!pagesContainer) return null;
+    var top = canvasArea.getBoundingClientRect().top;
+    for(var i=0;i<pageOrder.length;i++){
+      var v = pageViews[pageOrder[i]];
+      if(!v) continue;
+      var r = v.wrap.getBoundingClientRect();
+      if(r.bottom > top + 1){
+        return { page: v.pn, frac: Math.max(0, Math.min(1, (top - r.top)/r.height)) };
+      }
+    }
+    return { page: pageOrder[pageOrder.length-1], frac: 0 };
+  }
+
+  function updateNav(){
+    if(!pdfDoc) return;
+    var curPos = pageOrder.indexOf(visiblePage)+1;
+    if(curPos<1) curPos = 1;
+    if(document.activeElement!==pageJumpInput) pageJumpInput.value = curPos;
+    pageJumpInput.max = numPages;
+    pageTotalEl.textContent = numPages;
+    prevPageBtn.disabled = curPos<=1;
+    nextPageBtn.disabled = curPos>=numPages;
+  }
+
+  function updateVisiblePage(){
+    if(!pagesContainer) return;
+    var ar = canvasArea.getBoundingClientRect();
+    var line = ar.top + ar.height*0.4;   // 화면 40% 높이에 걸친 페이지를 "보고 있는 페이지"로
+    var found = null;
+    for(var i=0;i<pageOrder.length;i++){
+      var v = pageViews[pageOrder[i]];
+      if(!v) continue;
+      var r = v.wrap.getBoundingClientRect();
+      if(r.top <= line) found = v.pn; else break;
+    }
+    visiblePage = (found!==null) ? found : pageOrder[0];
+    updateNav();
+  }
+  var scrollTick = false;
+  canvasArea.addEventListener('scroll', function(){
+    if(scrollTick) return;
+    scrollTick = true;
+    requestAnimationFrame(function(){ scrollTick = false; updateVisiblePage(); });
+  });
+
+  function scrollToPage(pn){
+    var v = pageViews[pn];
+    if(!v) return;
+    canvasArea.scrollTop += v.wrap.getBoundingClientRect().top - canvasArea.getBoundingClientRect().top - 12;
+    visiblePage = pn;
+    updateNav();
+  }
+
+  // 문서가 바뀌었을 때(처음 열기·추가·삭제) 크기를 다시 읽고 목록을 새로 만듦
+  function refreshDocLayout(anchor){
+    return loadPageSizes().then(function(){ buildLayout(anchor); });
+  }
+
   prevPageBtn.addEventListener('click', function(){
-    var idx = pageOrder.indexOf(currentPage);
-    if(idx>0) renderPage(pageOrder[idx-1]);
+    var idx = pageOrder.indexOf(visiblePage);
+    if(idx>0) scrollToPage(pageOrder[idx-1]);
   });
   nextPageBtn.addEventListener('click', function(){
-    var idx = pageOrder.indexOf(currentPage);
-    if(idx>=0 && idx<pageOrder.length-1) renderPage(pageOrder[idx+1]);
+    var idx = pageOrder.indexOf(visiblePage);
+    if(idx>=0 && idx<pageOrder.length-1) scrollToPage(pageOrder[idx+1]);
   });
 
   function jumpToTypedPage(){
     if(!pdfDoc) return;
-    var curPos = pageOrder.indexOf(currentPage)+1;
+    var curPos = pageOrder.indexOf(visiblePage)+1;
     var pos = parseInt(pageJumpInput.value, 10);
     if(isNaN(pos)) pos = curPos;
     pos = Math.max(1, Math.min(numPages, pos));
     pageJumpInput.value = pos;
     var target = pageOrder[pos-1];
-    if(target!==undefined && target!==currentPage) renderPage(target);
+    if(target!==undefined) scrollToPage(target);
   }
   pageJumpInput.addEventListener('keydown', function(e){
     if(e.key==='Enter'){ e.preventDefault(); jumpToTypedPage(); pageJumpInput.blur(); }
@@ -371,12 +576,13 @@
   pageJumpInput.addEventListener('blur', jumpToTypedPage);
   pageJumpInput.addEventListener('click', function(e){ e.stopPropagation(); pageJumpInput.select(); });
 
-  function computeFitScale(vpWidth, vpHeight){
-    var padW = 60, padH = 60;
-    var areaW = Math.max(canvasArea.clientWidth - padW, 200);
-    var areaH = Math.max(canvasArea.clientHeight - padH, 200);
-    var s = Math.min(areaW/vpWidth, areaH/vpHeight);
-    return Math.max(0.4, Math.min(s, 4));
+  // 화면 너비에 맞춤 (가장 넓은 페이지 기준) — 인터넷 PDF 보기처럼 위아래로 스크롤
+  function computeFitScale(){
+    var areaW = Math.max(canvasArea.clientWidth - 76, 200);
+    var maxW = 0;
+    Object.keys(pageSizes).forEach(function(k){ maxW = Math.max(maxW, pageSizes[k].w); });
+    if(!maxW) maxW = 600;
+    return Math.max(0.4, Math.min(areaW/maxW, 4));
   }
   function updateZoomLabel(){
     zoomLabel.textContent = Math.round(editScale/BASELINE_SCALE*100) + '%';
@@ -393,74 +599,27 @@
   }
   function setZoom(newScale){
     newScale = Math.max(0.4, Math.min(newScale, 4));
+    if(Math.abs(newScale-editScale) < 1e-6) return;
+    var anchor = currentAnchor();
+    closeTextEditor(true);
     var ratio = newScale/editScale;
     rescaleAnnotations(ratio);
+    // 실행 취소 기록도 같은 배율로 맞춤
+    [undoStack, redoStack].forEach(function(stack){
+      stack.forEach(function(snap){
+        var keep = annotations; annotations = snap; rescaleAnnotations(ratio); annotations = keep;
+      });
+    });
     editScale = newScale;
     updateZoomLabel();
-    if(pdfDoc) renderPage(currentPage);
+    if(pdfDoc) buildLayout(anchor);
   }
   zoomInBtn.addEventListener('click', function(){ setZoom(editScale*1.2); });
   zoomOutBtn.addEventListener('click', function(){ setZoom(editScale/1.2); });
   zoomFitBtn.addEventListener('click', function(){
     if(!pdfDoc) return;
-    pdfDoc.getPage(currentPage).then(function(page){
-      var vp1 = page.getViewport({scale:1});
-      setZoom(computeFitScale(vp1.width, vp1.height));
-    });
+    setZoom(computeFitScale());
   });
-
-  function renderPage(num){
-    closeTextEditor(true);
-    currentPage = num;
-    selectedId = null;
-    selectedGroupIds = [];
-    updateDeleteBtn();
-    pdfDoc.getPage(num).then(function(page){
-      var viewport = page.getViewport({scale: editScale});
-      if(!pageWrap){
-        pageWrap = document.createElement('div');
-        pageWrap.className = 'pme-page-wrap';
-        pdfCanvas = document.createElement('canvas');
-        textLayerDiv = document.createElement('div');
-        textLayerDiv.className = 'pme-textlayer';
-        overlayCanvas = document.createElement('canvas');
-        overlayCanvas.className = 'pme-overlay';
-        pageWrap.appendChild(pdfCanvas);
-        pageWrap.appendChild(textLayerDiv);
-        pageWrap.appendChild(overlayCanvas);
-        canvasArea.appendChild(pageWrap);
-        pdfCtx = pdfCanvas.getContext('2d');
-        overlayCtx = overlayCanvas.getContext('2d');
-        attachOverlayEvents();
-      }
-      pageCssWidth = viewport.width; pageCssHeight = viewport.height;
-      pdfCanvas.width = Math.floor(viewport.width*OUTPUT_SCALE); pdfCanvas.height = Math.floor(viewport.height*OUTPUT_SCALE);
-      pdfCanvas.style.width = viewport.width + 'px'; pdfCanvas.style.height = viewport.height + 'px';
-      overlayCanvas.width = Math.floor(viewport.width*OUTPUT_SCALE); overlayCanvas.height = Math.floor(viewport.height*OUTPUT_SCALE);
-      overlayCanvas.style.width = viewport.width + 'px'; overlayCanvas.style.height = viewport.height + 'px';
-      overlayCtx.setTransform(OUTPUT_SCALE, 0, 0, OUTPUT_SCALE, 0, 0);
-      pageWrap.style.width = viewport.width + 'px';
-      pageWrap.style.height = viewport.height + 'px';
-      textLayerDiv.style.width = viewport.width + 'px';
-      textLayerDiv.style.height = viewport.height + 'px';
-      textLayerDiv.innerHTML = '';
-      page.render({canvasContext: pdfCtx, viewport: viewport, transform: [OUTPUT_SCALE,0,0,OUTPUT_SCALE,0,0]}).promise.then(function(){
-        redraw();
-        var curPos = pageOrder.indexOf(currentPage)+1;
-        if(curPos<1) curPos = 1;
-        pageJumpInput.value = curPos;
-        pageJumpInput.max = numPages;
-        pageTotalEl.textContent = numPages;
-        prevPageBtn.disabled = curPos<=1;
-        nextPageBtn.disabled = curPos>=numPages;
-        statusEl.textContent = fileNameBase + '.pdf' + '\n' + numPages + '페이지';
-        updateInteractionMode();
-        page.getTextContent().then(function(textContent){
-          buildTextLayer(textContent, textLayerDiv, viewport);
-        });
-      });
-    });
-  }
 
   function buildTextLayer(textContent, container, viewport){
     container.innerHTML = '';
@@ -533,7 +692,7 @@
     annotations = undoStack.pop();
     selectedId = null;
     selectedGroupIds = [];
-    redraw(); updateUndoRedoBtns(); updateDeleteBtn();
+    redrawAll(); updateUndoRedoBtns(); updateDeleteBtn();
   });
   redoBtn.addEventListener('click', function(){
     if(!redoStack.length) return;
@@ -541,7 +700,7 @@
     annotations = redoStack.pop();
     selectedId = null;
     selectedGroupIds = [];
-    redraw(); updateUndoRedoBtns(); updateDeleteBtn();
+    redrawAll(); updateUndoRedoBtns(); updateDeleteBtn();
   });
   deleteBtn.addEventListener('click', deleteSelected);
   function deleteSelected(){
@@ -736,11 +895,12 @@
     return false;
   }
 
-  function attachOverlayEvents(){
-    overlayCanvas.addEventListener('pointerdown', function(e){
+  function attachOverlayEvents(ov, pn){
+    ov.addEventListener('pointerdown', function(e){
       if(e.pointerType==='mouse' && e.button!==0) return;
       if(activePointerId!==null && activePointerId!==e.pointerId) return;
       e.preventDefault();
+      if(pn!==currentPage || overlayCanvas!==ov){ lastTap = null; activatePage(pn); }
       activePointerId = e.pointerId;
       try { overlayCanvas.setPointerCapture(e.pointerId); } catch(err){}
       var p = getCanvasCoords(e);
@@ -853,13 +1013,14 @@
       }
     });
 
-    overlayCanvas.addEventListener('pointermove', function(e){
+    ov.addEventListener('pointermove', function(e){
       if(activePointerId!==null && e.pointerId!==activePointerId) return;
       if(panStart){
         canvasArea.scrollLeft = panStart.left - (e.clientX - panStart.x);
         canvasArea.scrollTop = panStart.top - (e.clientY - panStart.y);
         return;
       }
+      if(ov!==overlayCanvas) return;   // 편집 중이 아닌 페이지 위에서 움직이는 건 무시
       var p = getCanvasCoords(e);
       lastMousePos = p;
       if(tool==='polygon' && polygonDraft){
@@ -898,7 +1059,7 @@
     });
 
     // 더블클릭은 pointerdown 에서 직접 판정 (터치 더블탭 포함). 기본 더블클릭 동작(글자 선택 등)만 막음
-    overlayCanvas.addEventListener('dblclick', function(e){ e.preventDefault(); });
+    ov.addEventListener('dblclick', function(e){ e.preventDefault(); });
   }
 
   function finalizePolygon(){
@@ -927,6 +1088,7 @@
 
   function performMagicFill(clickPointCss){
     if(!pdfCtx || !pageCssWidth || !pageCssHeight) return null;
+    if(!pageViews[currentPage] || !pageViews[currentPage].rendered) return null;
     var radius = currentMagicRadius;
     var cropX = Math.max(0, clickPointCss.x - radius);
     var cropY = Math.max(0, clickPointCss.y - radius);
@@ -1011,7 +1173,7 @@
     if(!entry){
       entry = { maskImg: new Image(), recolored: null };
       magicImageCache[a.id] = entry;
-      entry.maskImg.onload = function(){ redraw(); };
+      entry.maskImg.onload = function(){ redrawAll(); };
       entry.maskImg.src = a.dataUrl;
       return;
     }
@@ -1235,11 +1397,18 @@
     }
   }
 
-  function redraw(){
-    if(!overlayCtx) return;
-    overlayCtx.clearRect(0,0,pageCssWidth, pageCssHeight);
-    var arr = pageAnns();
-    arr.forEach(function(a){ drawAnn(overlayCtx, a, selectedGroupIds.indexOf(a.id)>=0, a.id===selectedId); });
+  function redraw(){ redrawPage(currentPage); }
+  function redrawAll(){ Object.keys(pageViews).forEach(function(k){ redrawPage(parseInt(k,10)); }); }
+  function redrawPage(pn){
+    var v = pageViews[pn];
+    if(!v || !v.rendered) return;
+    var isCur = (pn===currentPage);
+    var ctxSaved = overlayCtx;
+    overlayCtx = v.overlayCtx;      // 아래 그리기 코드는 overlayCtx 를 씀
+    overlayCtx.setTransform(OUTPUT_SCALE, 0, 0, OUTPUT_SCALE, 0, 0);
+    overlayCtx.clearRect(0,0,v.cssW, v.cssH);
+    (annotations[pn] || []).forEach(function(a){ drawAnn(overlayCtx, a, isCur && selectedGroupIds.indexOf(a.id)>=0, isCur && a.id===selectedId); });
+    if(!isCur){ overlayCtx = ctxSaved; return; }
     if(tempAnn){
       var t = Object.assign({}, tempAnn);
       if(t.w<0){ t.x += t.w; t.w=-t.w; }
@@ -1266,6 +1435,7 @@
       });
       overlayCtx.restore();
     }
+    overlayCtx = ctxSaved;
   }
 
   function hexToRgbLib(hex){
@@ -1534,18 +1704,15 @@
     syncPageOrder();
     modalHeaderCount.textContent = '총 ' + numPages + '페이지';
     modalBackdrop.style.display = 'flex';
+    orderAtOpen = pageOrder.join(',');
     renderModalGrid();
   }
+  var orderAtOpen = '';
   function closePageManager(){
     modalBackdrop.style.display = 'none';
     if(pdfDoc){
-      var curPos = pageOrder.indexOf(currentPage)+1;
-      if(curPos<1) curPos = 1;
-      pageJumpInput.value = curPos;
-      pageJumpInput.max = numPages;
-      pageTotalEl.textContent = numPages;
-      prevPageBtn.disabled = curPos<=1;
-      nextPageBtn.disabled = curPos>=numPages;
+      if(pageOrder.join(',')!==orderAtOpen){ buildLayout({ page: visiblePage, frac: 0 }); }
+      else updateNav();
     }
   }
   pageManagerBtn.addEventListener('click', openPageManager);
@@ -2158,7 +2325,7 @@
       updateUndoRedoBtns(); updateDeleteBtn();
       currentPage = Math.min(currentPage, numPages);
       renderModalGrid();
-      renderPage(currentPage);
+      refreshDocLayout({ page: Math.min(visiblePage, numPages), frac: 0 });
       modalStatus.textContent = toDelete.length + '개 페이지 삭제 완료 (총 ' + numPages + '페이지 남음)';
     }).catch(function(err){
       console.error(err);

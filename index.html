@@ -134,7 +134,8 @@
       linear-gradient(90deg, rgba(15,148,136,0.06) 1px, transparent 1px);
     background-size: 24px 24px;
   }
-  .pme-page-wrap { position: relative; box-shadow: 0 4px 18px rgba(27,39,51,0.16); background: #fff; margin: 0 auto; }
+  .pme-pages { display: flex; flex-direction: column; gap: 18px; width: max-content; min-width: 100%; padding-bottom: 28px; }
+  .pme-page-wrap { flex-shrink: 0; position: relative; box-shadow: 0 4px 18px rgba(27,39,51,0.16); background: #fff; margin: 0 auto; }
   .pme-page-wrap canvas { display: block; }
   .pme-page-wrap canvas.pme-overlay { position: absolute; top: 0; left: 0; cursor: crosshair; touch-action: none; }
   .pme-textlayer {
@@ -484,6 +485,6 @@
 <script src="lib/pdf.worker.min.js?v=feabdf3097" integrity="sha384-SnzOobpRMLXZ52iJvZm/C0fYw0OQemTXzTjIsdsfMcrCtCEe9qgzxTd3RSklO5x2" crossorigin="anonymous"></script>
 <script src="lib/pdf-lib.min.js?v=0f9a5cad07" integrity="sha384-weMABwrltA6jWR8DDe9Jp5blk+tZQh7ugpCsF3JwSA53WZM9/14PjS5LAJNHNjAI" crossorigin="anonymous"></script>
 <script src="lib/jszip.min.js?v=acc7e41455" integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG" crossorigin="anonymous"></script>
-<script src="editor.js?v=ccc58c711a" integrity="sha384-iUGyXaXVX4PV6ENt0c6YnRdqDMT7ADNhg67IJSIkGDbRpcfcfx0Win3f5QYd15F8" crossorigin="anonymous"></script>
+<script src="editor.js?v=7e206e557f" integrity="sha384-T3Z32/Z9JlVtCc4tj9uhxGTmjr9B65oFmH0j9owXIUJ+eJZGAdqVCGpha8rwUwhN" crossorigin="anonymous"></script>
 </body>
 </html>
