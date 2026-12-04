@@ -169,6 +169,18 @@
     outline: none; resize: none; overflow: hidden; white-space: pre;
   }
   input[type=file] { display: none; }
+  .pme-layer-search { width: 100%; background: #FFFFFF; border: 1px solid #DCE3E9; color: #1B2733; border-radius: 4px; padding: 5px 7px; font-size: 12px; }
+  .pme-layer-allbtn { font-size: 11px; font-family: 'IBM Plex Mono', monospace; padding: 5px 4px; }
+  .pme-layer-list { margin-top: 6px; max-height: 280px; overflow-y: auto; background: #FFFFFF; border: 1px solid #DCE3E9; border-radius: 6px; padding: 3px 0; }
+  .pme-layer-item { display: flex; align-items: center; gap: 6px; padding: 3px 4px; font-size: 11.5px; color: #34424F; cursor: pointer; }
+  .pme-layer-item:hover { background: #EAFBF9; }
+  .pme-layer-item input { margin: 0; flex-shrink: 0; }
+  .pme-layer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pme-layer-solo { visibility: hidden; flex-shrink: 0; background: #E8F6F4; color: #0B6E63; border: 1px solid #9FDDD4; border-radius: 4px; font-size: 10px; padding: 1px 5px; cursor: pointer; }
+  .pme-layer-item:hover .pme-layer-solo, .pme-layer-solo:focus { visibility: visible; }
+  @media (hover: none) { .pme-layer-solo { visibility: visible; } }
+  .pme-layer-head { font-size: 11px; font-weight: 600; color: #0B6E63; padding: 5px 4px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pme-layer-none { font-size: 11px; color: #6B7684; padding: 6px; }
   #pmePageJumpInput::-webkit-outer-spin-button,
   #pmePageJumpInput::-webkit-inner-spin-button {
     -webkit-appearance: none; margin: 0;
@@ -366,6 +378,20 @@
       </div>
     </div>
 
+    <div id="pmeLayerPanel" style="display:none;">
+      <div class="pme-divider" style="margin-bottom:12px;"></div>
+      <p class="pme-section-label">레이어 <span id="pmeLayerCount" style="text-transform:none;"></span></p>
+      <div id="pmeLayerTools">
+        <input type="search" id="pmeLayerSearch" class="pme-layer-search" placeholder="레이어 이름 검색" autocomplete="off">
+        <div class="pme-actions" style="margin-top:6px;">
+          <button class="pme-icon-btn pme-layer-allbtn" id="pmeLayerAllOn" title="목록의 레이어 모두 켜기 (검색 중이면 검색된 것만)">모두 켜기</button>
+          <button class="pme-icon-btn pme-layer-allbtn" id="pmeLayerAllOff" title="목록의 레이어 모두 끄기 (검색 중이면 검색된 것만)">모두 끄기</button>
+        </div>
+      </div>
+      <div id="pmeLayerList" class="pme-layer-list"></div>
+      <p id="pmeLayerEmpty" style="display:none; font-size:10.5px; color:#6B7684; margin:0; line-height:1.5;">이 PDF에는 레이어 정보가 없어요. CAD에서 PDF로 바꿀 때 <b>DWG To PDF.pc3</b>로 플롯하고 PDF 옵션의 <b>"레이어 정보 포함"</b>을 켜면 레이어별로 끄고 켤 수 있어요.</p>
+    </div>
+
     <div class="pme-divider"></div>
 
     <div>
@@ -485,6 +511,6 @@
 <script src="lib/pdf.worker.min.js?v=feabdf3097" integrity="sha384-SnzOobpRMLXZ52iJvZm/C0fYw0OQemTXzTjIsdsfMcrCtCEe9qgzxTd3RSklO5x2" crossorigin="anonymous"></script>
 <script src="lib/pdf-lib.min.js?v=0f9a5cad07" integrity="sha384-weMABwrltA6jWR8DDe9Jp5blk+tZQh7ugpCsF3JwSA53WZM9/14PjS5LAJNHNjAI" crossorigin="anonymous"></script>
 <script src="lib/jszip.min.js?v=acc7e41455" integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG" crossorigin="anonymous"></script>
-<script src="editor.js?v=7e206e557f" integrity="sha384-T3Z32/Z9JlVtCc4tj9uhxGTmjr9B65oFmH0j9owXIUJ+eJZGAdqVCGpha8rwUwhN" crossorigin="anonymous"></script>
+<script src="editor.js?v=a27baf972c" integrity="sha384-IqbcXiUK5i2Bq2UEvncQohcmmXqf7GTlbvZBqdqP0CUDiyokV7hMImM6bq8OykoO" crossorigin="anonymous"></script>
 </body>
 </html>

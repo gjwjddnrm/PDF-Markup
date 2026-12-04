@@ -175,18 +175,118 @@
     }
   }
 
+  // ===== CAD 레이어(PDF 선택적 내용, OCG) =====
+  // pdf-lib 의 copyPages 는 페이지만 복사하고 문서 전체의 레이어 목록(/OCProperties)은 버려서
+  // 레이어가 사라짐 → 같은 복사기(copier)로 페이지와 레이어 목록을 함께 복사해 연결을 유지
+  var NM = function(n){ return PDFLib.PDFName.of(n); };
+
+  function emptyOcProperties(ctx){
+    var d = ctx.obj({});
+    d.set(NM('BaseState'), NM('ON'));
+    d.set(NM('Order'), ctx.obj([])); d.set(NM('ON'), ctx.obj([])); d.set(NM('OFF'), ctx.obj([]));
+    var ocp = ctx.obj({});
+    ocp.set(NM('OCGs'), ctx.obj([])); ocp.set(NM('D'), d);
+    return ocp;
+  }
+
+  function mergeLayerInfo(srcDoc, destDoc, copier, label){
+    var Dict = PDFLib.PDFDict, Arr = PDFLib.PDFArray;
+    var srcOcp = srcDoc.catalog.lookupMaybe(NM('OCProperties'), Dict);
+    if(!srcOcp) return;
+    var ocp = copier.copy(srcOcp);               // 레퍼런스가 대상 문서 기준으로 바뀐 사본
+    var ocgs = ocp.lookupMaybe(NM('OCGs'), Arr);
+    if(!ocgs || !ocgs.size()) return;
+    var ctx = destDoc.context;
+    var D = ocp.lookupMaybe(NM('D'), Dict) || ctx.obj({});
+    var all = ocgs.asArray();
+    var onArr = D.lookupMaybe(NM('ON'), Arr), offArr = D.lookupMaybe(NM('OFF'), Arr);
+    var base = D.lookupMaybe(NM('BaseState'), PDFLib.PDFName);
+    var off;
+    if(base && base.asString()==='/OFF'){
+      var onKeys = onArr ? onArr.asArray().map(String) : [];
+      off = all.filter(function(r){ return onKeys.indexOf(String(r))<0; });
+    } else {
+      off = offArr ? offArr.asArray() : [];
+    }
+    var orderArr = D.lookupMaybe(NM('Order'), Arr);
+    var orderItems = orderArr ? orderArr.asArray() : all.slice();
+
+    var destOcp = destDoc.catalog.lookupMaybe(NM('OCProperties'), Dict);
+    if(!destOcp){ destOcp = emptyOcProperties(ctx); destDoc.catalog.set(NM('OCProperties'), destOcp); }
+    var dOcgs = destOcp.lookupMaybe(NM('OCGs'), Arr);
+    if(!dOcgs){ dOcgs = ctx.obj([]); destOcp.set(NM('OCGs'), dOcgs); }
+    var dD = destOcp.lookupMaybe(NM('D'), Dict);
+    if(!dD){ dD = ctx.obj({}); destOcp.set(NM('D'), dD); }
+    ['Order','OFF'].forEach(function(k){ if(!dD.lookupMaybe(NM(k), Arr)) dD.set(NM(k), ctx.obj([])); });
+    var dOrder = dD.lookupMaybe(NM('Order'), Arr), dOff = dD.lookupMaybe(NM('OFF'), Arr);
+    var have = dOcgs.asArray().map(String);
+    all.forEach(function(r){ if(have.indexOf(String(r))<0) dOcgs.push(r); });
+    if(label){
+      dOrder.push(ctx.obj([PDFLib.PDFHexString.fromText(label)].concat(orderItems)));  // 파일 이름으로 묶음
+    } else {
+      orderItems.forEach(function(it){ dOrder.push(it); });
+    }
+    off.forEach(function(r){ dOff.push(r); });
+    ['RBGroups','Locked'].forEach(function(k){
+      var src = D.lookupMaybe(NM(k), Arr);
+      if(!src) return;
+      var dst = dD.lookupMaybe(NM(k), Arr);
+      if(!dst){ dst = ctx.obj([]); dD.set(NM(k), dst); }
+      src.asArray().forEach(function(x){ dst.push(x); });
+    });
+  }
+
+  function copyPagesKeepLayers(srcDoc, destDoc, indices, label){
+    return srcDoc.flush().then(function(){
+      var copier = PDFLib.PDFObjectCopier.for(srcDoc.context, destDoc.context);
+      var srcPages = srcDoc.getPages();
+      var pages = indices.map(function(i){
+        var node = copier.copy(srcPages[i].node);
+        var ref = destDoc.context.register(node);
+        return PDFLib.PDFPage.of(node, ref, destDoc);
+      });
+      mergeLayerInfo(srcDoc, destDoc, copier, label);
+      pages.forEach(function(pg){ destDoc.addPage(pg); });
+      return destDoc;
+    });
+  }
+
+  // 화면에서 켜고 끈 상태를 PDF의 기본 레이어 상태(/D /ON /OFF)로 적어 넣음
+  // (저장한 PDF를 다른 프로그램으로 열어도 같은 상태로 보이고, 레이어는 그대로 남아 다시 켤 수 있음)
+  function layerIdToRef(id){
+    var m = /^(\d+)R(\d*)$/.exec(String(id));
+    return m ? PDFLib.PDFRef.of(parseInt(m[1],10), m[2] ? parseInt(m[2],10) : 0) : null;
+  }
+  function applyLayerStateToDoc(doc){
+    if(!ocConfig || ocConfigDoc!==pdfDoc) return;
+    var ocp = doc.catalog.lookupMaybe(NM('OCProperties'), PDFLib.PDFDict);
+    if(!ocp) return;
+    var D = ocp.lookupMaybe(NM('D'), PDFLib.PDFDict);
+    if(!D){ D = doc.context.obj({}); ocp.set(NM('D'), D); }
+    var groups = ocConfig.getGroups() || {};
+    var on = [], off = [];
+    Object.keys(groups).forEach(function(id){
+      var ref = layerIdToRef(id);
+      if(!ref) return;
+      (groups[id].visible ? on : off).push(ref);
+    });
+    D.set(NM('BaseState'), NM('ON'));
+    D.set(NM('ON'), doc.context.obj(on));
+    D.set(NM('OFF'), doc.context.obj(off));
+  }
+
   function mergePdfFilesInOrder(existingBytes, fileArray){
     var basePromise = existingBytes ? PDFLib.PDFDocument.load(existingBytes) : PDFLib.PDFDocument.create();
+    var useLabels = !!existingBytes || fileArray.length>1;   // 여러 파일이면 레이어를 파일 이름별로 묶음
     return basePromise.then(function(baseDoc){
+      if(existingBytes) applyLayerStateToDoc(baseDoc);        // 지금 켜고 끈 상태 유지
       var chain = Promise.resolve();
       fileArray.forEach(function(file){
         chain = chain.then(function(){
           return file.arrayBuffer().then(function(buf){
             return PDFLib.PDFDocument.load(buf).then(function(addDoc){
               var indices = addDoc.getPages().map(function(_, idx){ return idx; });
-              return baseDoc.copyPages(addDoc, indices).then(function(copied){
-                copied.forEach(function(p){ baseDoc.addPage(p); });
-              });
+              return copyPagesKeepLayers(addDoc, baseDoc, indices, useLabels ? file.name.replace(/\.pdf$/i,'') : null);
             });
           });
         });
@@ -216,7 +316,7 @@
       pageManagerBtn.disabled = false;
       resetBtn.disabled = false;
       filenameLabel.textContent = displayName;
-      return loadPageSizes().then(function(){
+      return loadLayers().then(loadPageSizes).then(function(){
         editScale = computeFitScale();
         updateZoomLabel();
         buildLayout(null);
@@ -292,6 +392,8 @@
 
     clearLayout();
     pageSizes = {};
+    ocConfig = null; ocConfigDoc = null;
+    buildLayerPanel();
 
     fileInput.value = '';
     filenameLabel.textContent = '';
@@ -372,6 +474,7 @@
     v.overlay.width = 0; v.overlay.height = 0;
     v.textLayer.innerHTML = '';
     v.rendered = false; v.rendering = false;
+    v.token = (v.token||0) + 1;
   }
 
   function renderView(pn){
@@ -379,24 +482,25 @@
     if(!v || v.rendered || v.rendering) return;
     v.rendering = true;
     var gen = layoutGen;
+    var tok = v.token = (v.token||0) + 1;   // 더 새로운 그리기가 시작되면 이전 것은 멈춤
     pdfDoc.getPage(pn).then(function(page){
-      if(gen!==layoutGen || !v.rendering) return;
+      if(gen!==layoutGen || tok!==v.token) return;
       var viewport = page.getViewport({scale: editScale});
       v.pdfCanvas.width = Math.floor(viewport.width*OUTPUT_SCALE); v.pdfCanvas.height = Math.floor(viewport.height*OUTPUT_SCALE);
       v.overlay.width = Math.floor(viewport.width*OUTPUT_SCALE); v.overlay.height = Math.floor(viewport.height*OUTPUT_SCALE);
-      v.task = page.render({canvasContext: v.pdfCanvas.getContext('2d'), viewport: viewport, transform: [OUTPUT_SCALE,0,0,OUTPUT_SCALE,0,0]});
+      v.task = page.render({canvasContext: v.pdfCanvas.getContext('2d'), viewport: viewport, transform: [OUTPUT_SCALE,0,0,OUTPUT_SCALE,0,0], optionalContentConfigPromise: ocPromise()});
       return v.task.promise.then(function(){
         v.task = null;
-        if(gen!==layoutGen || !v.rendering) return;
+        if(gen!==layoutGen || tok!==v.token) return;
         v.rendered = true; v.rendering = false;
         redrawPage(pn);
         return page.getTextContent().then(function(textContent){
-          if(gen!==layoutGen || !v.rendered) return;
+          if(gen!==layoutGen || tok!==v.token) return;
           buildTextLayer(textContent, v.textLayer, viewport);
         });
       });
     }).catch(function(err){
-      v.rendering = false;
+      if(tok===v.token) v.rendering = false;
       if(err && err.name==='RenderingCancelledException') return;
       console.error(err);
     });
@@ -546,9 +650,168 @@
     updateNav();
   }
 
+  // ===== 레이어 패널 =====
+  var ocConfig = null;       // pdf.js 의 레이어 설정 (켜고 끈 상태를 가짐)
+  var ocConfigDoc = null;    // 그 설정이 속한 문서
+  var layerPanel = document.getElementById('pmeLayerPanel');
+  var layerList = document.getElementById('pmeLayerList');
+  var layerSearch = document.getElementById('pmeLayerSearch');
+  var layerCount = document.getElementById('pmeLayerCount');
+  var layerEmpty = document.getElementById('pmeLayerEmpty');
+  var layerTools = document.getElementById('pmeLayerTools');
+
+  function ocPromise(){ return (ocConfig && ocConfigDoc===pdfDoc) ? Promise.resolve(ocConfig) : null; }
+
+  function loadLayers(){
+    var doc = pdfDoc;
+    return doc.getOptionalContentConfig().then(function(cfg){
+      if(doc!==pdfDoc) return;
+      ocConfig = (cfg && cfg.getGroups()) ? cfg : null;
+      ocConfigDoc = doc;
+      buildLayerPanel();
+    }).catch(function(err){
+      console.error(err);
+      ocConfig = null; ocConfigDoc = doc;
+      buildLayerPanel();
+    });
+  }
+
+  // 레이어 순서(/Order)를 [{id} | {name, children}] 모양으로. 순서에 없는 레이어는 끝에 붙임
+  function layerTree(){
+    var groups = ocConfig.getGroups() || {};
+    var seen = {};
+    function walk(items){
+      var out = [];
+      (items || []).forEach(function(it){
+        if(typeof it === 'string'){
+          if(groups[it] && !seen[it]){ seen[it] = true; out.push({ id: it }); }
+        } else if(it && Array.isArray(it.order)){
+          var kids = walk(it.order);
+          if(it.name) out.push({ name: it.name, children: kids });
+          else out = out.concat(kids);
+        }
+      });
+      return out;
+    }
+    var tree = walk(ocConfig.getOrder() || []);
+    Object.keys(groups).forEach(function(id){ if(!seen[id]) tree.push({ id: id }); });
+    return tree;
+  }
+
+  function layerName(id){
+    var g = ocConfig.getGroups()[id];
+    return (g && g.name) ? g.name : '(이름 없음)';
+  }
+
+  function updateLayerCount(){
+    if(!ocConfig){ layerCount.textContent = ''; return; }
+    var groups = ocConfig.getGroups() || {};
+    var ids = Object.keys(groups);
+    var offN = ids.filter(function(id){ return !groups[id].visible; }).length;
+    layerCount.textContent = ids.length + '개' + (offN ? ' · ' + offN + '개 꺼짐' : '');
+  }
+
+  // 검색어에 맞는 레이어 id 목록 (모두 켜기/끄기도 이 목록에만 적용)
+  function filteredLayerIds(){
+    var q = (layerSearch.value || '').trim().toLowerCase();
+    var groups = ocConfig ? (ocConfig.getGroups() || {}) : {};
+    return Object.keys(groups).filter(function(id){ return !q || layerName(id).toLowerCase().indexOf(q)>=0; });
+  }
+
+  function buildLayerPanel(){
+    if(!pdfDoc){ layerPanel.style.display = 'none'; return; }
+    layerPanel.style.display = 'block';
+    layerList.innerHTML = '';
+    if(!ocConfig){
+      layerEmpty.style.display = 'block';
+      layerTools.style.display = 'none';
+      layerList.style.display = 'none';
+      layerCount.textContent = '';
+      return;
+    }
+    layerEmpty.style.display = 'none';
+    layerTools.style.display = 'block';
+    layerList.style.display = 'block';
+    var q = (layerSearch.value || '').trim().toLowerCase();
+    var groups = ocConfig.getGroups();
+    function match(id){ return !q || layerName(id).toLowerCase().indexOf(q)>=0; }
+    function hasMatch(node){ return node.id ? match(node.id) : node.children.some(hasMatch); }
+    function add(node, depth){
+      if(!hasMatch(node)) return;
+      if(node.id){
+        var row = document.createElement('label');
+        row.className = 'pme-layer-item';
+        row.style.paddingLeft = (4 + depth*12) + 'px';
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = groups[node.id].visible;
+        cb.addEventListener('change', function(){ setLayerVisible([node.id], cb.checked); });
+        var nm = document.createElement('span');
+        nm.className = 'pme-layer-name';
+        nm.textContent = layerName(node.id);   // 글자로만 넣음 (PDF 안의 이름이 코드로 실행되지 않음)
+        nm.title = layerName(node.id);
+        var solo = document.createElement('button');
+        solo.type = 'button'; solo.className = 'pme-layer-solo'; solo.textContent = '이것만';
+        solo.title = '이 레이어만 보기 (나머지 모두 끄기)';
+        solo.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); soloLayer(node.id); });
+        row.appendChild(cb); row.appendChild(nm); row.appendChild(solo);
+        layerList.appendChild(row);
+      } else {
+        var head = document.createElement('div');
+        head.className = 'pme-layer-head';
+        head.style.paddingLeft = (4 + depth*12) + 'px';
+        head.textContent = node.name;
+        head.title = node.name;
+        layerList.appendChild(head);
+        node.children.forEach(function(ch){ add(ch, depth+1); });
+      }
+    }
+    layerTree().forEach(function(n){ add(n, 0); });
+    if(!layerList.children.length){
+      var none = document.createElement('div');
+      none.className = 'pme-layer-none';
+      none.textContent = '검색과 맞는 레이어가 없어요';
+      layerList.appendChild(none);
+    }
+    updateLayerCount();
+  }
+
+  function setLayerVisible(ids, visible){
+    if(!ocConfig) return;
+    ids.forEach(function(id){ ocConfig.setVisibility(id, visible); });
+    buildLayerPanel();
+    scheduleLayerRerender();
+  }
+  function soloLayer(id){
+    if(!ocConfig) return;
+    Object.keys(ocConfig.getGroups()).forEach(function(k){ ocConfig.setVisibility(k, k===id); });
+    buildLayerPanel();
+    scheduleLayerRerender();
+  }
+
+  // 여러 번 연속으로 눌러도 한 번만 다시 그림
+  var layerRerenderTimer = null;
+  function scheduleLayerRerender(){
+    if(layerRerenderTimer) clearTimeout(layerRerenderTimer);
+    layerRerenderTimer = setTimeout(function(){
+      layerRerenderTimer = null;
+      Object.keys(pageViews).forEach(function(k){
+        var v = pageViews[k];
+        if(!(v.rendered || v.rendering)) return;
+        if(v.task){ try { v.task.cancel(); } catch(err){} v.task = null; }
+        v.rendered = false; v.rendering = false;
+        renderView(v.pn);
+      });
+    }, 120);
+  }
+
+  layerSearch.addEventListener('input', buildLayerPanel);
+  document.getElementById('pmeLayerAllOn').addEventListener('click', function(){ setLayerVisible(filteredLayerIds(), true); });
+  document.getElementById('pmeLayerAllOff').addEventListener('click', function(){ setLayerVisible(filteredLayerIds(), false); });
+
   // 문서가 바뀌었을 때(처음 열기·추가·삭제) 크기를 다시 읽고 목록을 새로 만듦
   function refreshDocLayout(anchor){
-    return loadPageSizes().then(function(){ buildLayout(anchor); });
+    return loadLayers().then(loadPageSizes).then(function(){ buildLayout(anchor); });
   }
 
   prevPageBtn.addEventListener('click', function(){
@@ -1452,21 +1715,20 @@
     if(fo < 0.99 && PDFLib.BlendMode && PDFLib.BlendMode.Multiply){ opts.blendMode = PDFLib.BlendMode.Multiply; }
   }
 
-  function scaleUpDocument(srcDoc, factor){
-    return PDFLib.PDFDocument.create().then(function(outDoc){
-      var srcPages = srcDoc.getPages();
-      var chain = Promise.resolve();
-      srcPages.forEach(function(srcPage){
-        chain = chain.then(function(){
-          return outDoc.embedPage(srcPage).then(function(embedded){
-            var size = srcPage.getSize();
-            var newPage = outDoc.addPage([size.width*factor, size.height*factor]);
-            newPage.drawPage(embedded, { x:0, y:0, xScale: factor, yScale: factor });
-          });
-        });
+  // 같은 문서 안에서 페이지 크기·내용을 함께 키움 (다른 문서로 옮기지 않아 레이어가 그대로 남음)
+  function scaleUpDocument(doc, factor){
+    doc.getPages().forEach(function(p){
+      var mb = p.getMediaBox(), cb = p.getCropBox();
+      p.scaleContent(factor, factor);
+      p.scaleAnnotations(factor, factor);
+      p.setMediaBox(mb.x*factor, mb.y*factor, mb.width*factor, mb.height*factor);
+      p.setCropBox(cb.x*factor, cb.y*factor, cb.width*factor, cb.height*factor);
+      ['BleedBox','TrimBox','ArtBox'].forEach(function(k){
+        var box = p.node.lookupMaybe(NM(k), PDFLib.PDFArray);
+        if(box) p.node.delete(NM(k));   // 키운 크기와 맞지 않는 보조 상자는 지움 (없으면 CropBox 사용)
       });
-      return chain.then(function(){ return outDoc; });
     });
+    return Promise.resolve(doc);
   }
 
   // 화면 좌표(CSS px, editScale 배율) → PDF 좌표.
@@ -1576,6 +1838,7 @@
 
   function buildAnnotatedPdfLibDoc(){
     return PDFLib.PDFDocument.load(pdfBytesOriginal).then(function(pdfLibDoc){
+      applyLayerStateToDoc(pdfLibDoc);
       var pages = pdfLibDoc.getPages();
       var chain = Promise.resolve();
       pages.forEach(function(page, i){
@@ -1609,10 +1872,7 @@
     var identity = order.length===srcDoc.getPageCount() && order.every(function(n, i){ return n===i+1; });
     if(identity) return Promise.resolve(srcDoc);
     return PDFLib.PDFDocument.create().then(function(outDoc){
-      return outDoc.copyPages(srcDoc, order.map(function(n){ return n-1; })).then(function(copied){
-        copied.forEach(function(p){ outDoc.addPage(p); });
-        return outDoc;
-      });
+      return copyPagesKeepLayers(srcDoc, outDoc, order.map(function(n){ return n-1; }), null);
     });
   }
 
@@ -1941,7 +2201,7 @@
       var ctx = c.getContext('2d');
       if(whiteBg){ ctx.fillStyle = '#fff'; ctx.fillRect(0,0,c.width,c.height); }
       var anns = annotations[pageNum] || [];
-      return page.render({canvasContext: ctx, viewport: vp}).promise.then(function(){
+      return page.render({canvasContext: ctx, viewport: vp, optionalContentConfigPromise: ocPromise()}).promise.then(function(){
         return ensureMagicLoaded(anns);
       }).then(function(){
         if(anns.length){
@@ -2006,8 +2266,7 @@
     buildAnnotatedPdfLibDoc().then(function(annotatedDoc){
       return PDFLib.PDFDocument.create().then(function(outDoc){
         var indices = sel.map(function(n){ return n-1; });
-        return outDoc.copyPages(annotatedDoc, indices).then(function(copiedPages){
-          copiedPages.forEach(function(p){ outDoc.addPage(p); });
+        return copyPagesKeepLayers(annotatedDoc, outDoc, indices, null).then(function(){
           var factor = parseFloat(exportScaleSelect.value) || 1;
           if(factor===1) return outDoc.save();
           return scaleUpDocument(outDoc, factor).then(function(scaledDoc){ return scaledDoc.save(); });
@@ -2296,12 +2555,10 @@
 
     modalStatus.textContent = '페이지 삭제하는 중...';
     PDFLib.PDFDocument.load(pdfBytesOriginal).then(function(srcDoc){
+      applyLayerStateToDoc(srcDoc);   // 지금 켜고 끈 레이어 상태 유지
       return PDFLib.PDFDocument.create().then(function(outDoc){
         var indices = keptList.map(function(n){ return n-1; });
-        return outDoc.copyPages(srcDoc, indices).then(function(copied){
-          copied.forEach(function(p){ outDoc.addPage(p); });
-          return outDoc.save();
-        });
+        return copyPagesKeepLayers(srcDoc, outDoc, indices, null).then(function(){ return outDoc.save(); });
       });
     }).then(function(newBytes){
       var newAnnotations = {};
